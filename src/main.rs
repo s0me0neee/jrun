@@ -1,11 +1,13 @@
+use anyhow::{Context, Result};
 use clap::Parser;
 use owo_colors::OwoColorize;
-use std::{path::PathBuf, process::exit};
+use std::path::{Path, PathBuf};
+use std::process::exit;
 use which::which_global;
 
 use crate::{
     config::{Config, Setting},
-    java::{Javac, Jvm},
+    java::{CompileJob, Compiled, Javac, Jvm},
     versions::{
         Toolchain, find_javac, find_jvm, find_one_javac, find_one_jvm,
         get_tool_info, java_major_version, list_available,
@@ -13,22 +15,26 @@ use crate::{
 };
 mod config;
 mod diagnostics;
-mod file;
 mod java;
 mod log;
 mod pretty;
+mod sources;
 mod versions;
+mod watch;
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
-    /// Java source file to compile and run
-    #[arg(required_unless_present_any = ["list", "set_default"])]
-    file: Option<String>,
+    /// Java source files or directories to compile; the class with main is run
+    #[arg(
+        value_name = "PATH",
+        required_unless_present_any = ["list", "set_default"]
+    )]
+    inputs: Vec<PathBuf>,
 
-    /// Output directory for compiled .class files
+    /// Output directory for compiled .class files [default: current dir]
     #[arg(short, long, value_name = "DIR")]
-    output: Option<String>,
+    output: Option<PathBuf>,
 
     /// JavaC version or path to use (e.g. "21", "21.0.2", "/usr/bin/javac")
     #[arg(long, value_name = "VERSION_OR_PATH")]
@@ -62,85 +68,176 @@ struct Args {
         allow_hyphen_values = true
     )]
     compiler_flags: Vec<String>,
+
+    /// Class to run when several sources define a main method
+    #[arg(short, long, value_name = "CLASS")]
+    main: Option<String>,
+
+    /// Recompile even if the output is up to date
+    #[arg(short, long)]
+    force: bool,
+
+    /// Rebuild and rerun whenever a source file changes
+    #[arg(long)]
+    watch: bool,
+
+    /// Arguments passed to the Java program (after `--`)
+    #[arg(last = true, value_name = "ARGS")]
+    program_args: Vec<String>,
+}
+
+pub struct Job {
+    toolchain: Toolchain,
+    out_dir: PathBuf,
+    wall: bool,
+    compiler_flags: Vec<String>,
+    main: Option<String>,
+    force: bool,
+    compile_only: bool,
+    program_args: Vec<String>,
 }
 
 #[tokio::main]
 async fn main() {
     setup_log();
     let args = Args::parse();
+    // Dropping real_main on SIGTERM kills any child via kill_on_drop
+    let code = tokio::select! {
+        res = real_main(args) => res.unwrap_or_else(|e| {
+            eprintln!("{}", error!("{:#}", e));
+            1
+        }),
+        code = terminated() => code,
+    };
+    exit(code);
+}
 
-    let config_path = setting_init().unwrap_or_else(|e| {
-        eprintln!("{}", error!("{}", e));
-        exit(1);
-    });
+#[cfg(unix)]
+async fn terminated() -> i32 {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut sig) => {
+            sig.recv().await;
+            143
+        }
+        Err(_) => std::future::pending().await,
+    }
+}
 
-    let config = config_init(&config_path).unwrap_or_else(|e| {
-        eprintln!("{}", error!("{}", e));
-        exit(1);
-    });
+#[cfg(not(unix))]
+async fn terminated() -> i32 {
+    std::future::pending().await
+}
+
+async fn real_main(args: Args) -> Result<i32> {
+    let config_path = setting_init()?;
+    let config = config_init(&config_path)?;
 
     if args.list {
-        if let Err(e) = list_available() {
-            eprintln!("{}", error!("{}", e));
-        }
-        if args.file.is_none() && !args.set_default {
-            return;
+        list_available();
+        if args.inputs.is_empty() && !args.set_default {
+            return Ok(0);
         }
     }
 
-    let toolchain = build_toolchain(&args, &config).unwrap_or_else(|e| {
-        eprintln!("{}", error!("{}", e));
-        exit(1);
-    });
+    let toolchain = build_toolchain(&args, &config)?;
 
     if args.set_default {
-        let new_config = Config {
-            jvm_path: PathBuf::from(toolchain.jvm.path.as_ref()),
-            javac_path: PathBuf::from(toolchain.javac.path.as_ref()),
-        };
-        if let Err(e) = new_config.write(&config_path) {
-            eprintln!("{}", error!("Failed to save default: {}", e));
-            exit(1);
+        save_default(&toolchain, &config_path)?;
+    }
+    if args.inputs.is_empty() {
+        return Ok(0);
+    }
+
+    warn_version_mismatch(&toolchain);
+
+    let out_dir = match args.output {
+        Some(dir) => std::path::absolute(dir)?,
+        None => std::env::current_dir().context("reading current dir")?,
+    };
+    let job = Job {
+        toolchain,
+        out_dir,
+        wall: args.wall,
+        compiler_flags: args.compiler_flags,
+        main: args.main,
+        force: args.force,
+        compile_only: args.compile_only,
+        program_args: args.program_args,
+    };
+
+    if args.watch {
+        watch::watch(&args.inputs, &job).await
+    } else {
+        build_and_run(&args.inputs, &job).await
+    }
+}
+
+pub async fn build_and_run(inputs: &[PathBuf], job: &Job) -> Result<i32> {
+    let sources = sources::collect(inputs)?;
+    let entry = if job.compile_only {
+        None
+    } else {
+        Some(sources::entry_class(&sources, job.main.as_deref())?)
+    };
+
+    let compile_job = CompileJob {
+        javac: &job.toolchain.javac,
+        sources: &sources,
+        out_dir: &job.out_dir,
+        wall: job.wall,
+        extra_flags: &job.compiler_flags,
+    };
+    let start = std::time::Instant::now();
+    match java::compile(&compile_job, entry.as_deref(), job.force).await? {
+        Compiled::Failed { log } => {
+            diagnostics::render_javac_errors(&log);
+            return Ok(1);
         }
-        println!("{}", info!("Config", "saved default toolchain:"));
-        println!(
-            "  JVM:   {} — {}",
-            toolchain.jvm.version, toolchain.jvm.path
-        );
-        println!(
-            "  JavaC: {} — {}",
-            toolchain.javac.version, toolchain.javac.path
-        );
-        if args.file.is_none() {
-            return;
+        Compiled::UpToDate => {
+            println!(
+                "{}",
+                info!("Compile", "up to date (use --force to rebuild)")
+            );
+        }
+        Compiled::Fresh { log } => {
+            if !log.is_empty() {
+                print!("{}", log);
+            }
+            println!(
+                "{}",
+                info!(
+                    "Compile",
+                    "success → {} ({})",
+                    job.out_dir.display(),
+                    fmt_duration(start.elapsed())
+                )
+            );
         }
     }
 
-    let file = match args.file {
-        Some(f) => f,
-        None => return,
+    let Some(entry) = entry else {
+        return Ok(0);
     };
+    let (code, elapsed) =
+        java::run(&job.toolchain.jvm, &job.out_dir, &entry, &job.program_args)
+            .await?;
+    if code == 0 {
+        println!("{}", info!("Run", "finished in {}", fmt_duration(elapsed)));
+    } else {
+        eprintln!(
+            "{}",
+            error!(
+                "process exited with code {} after {}",
+                code,
+                fmt_duration(elapsed)
+            )
+        );
+    }
+    Ok(code)
+}
 
-    let target_path =
-        file::validate_file(PathBuf::from(&file)).unwrap_or_else(|e| {
-            eprintln!("{}", error!("{}: {}", e, file));
-            exit(1);
-        });
-
-    let class_name = target_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_else(|| {
-            eprintln!(
-                "{}",
-                error!("Cannot determine class name from file path")
-            );
-            exit(1);
-        })
-        .to_string();
-
-    let output_path = args.output.map(PathBuf::from);
-
+fn warn_version_mismatch(toolchain: &Toolchain) {
     if let (Some(javac_v), Some(jvm_v)) = (
         java_major_version(&toolchain.javac.version),
         java_major_version(&toolchain.jvm.version),
@@ -158,50 +255,25 @@ async fn main() {
             )
         );
     }
+}
 
-    let compile_start = std::time::Instant::now();
-    let (out_msg, out_dir) = java::compile(
-        &toolchain,
-        target_path,
-        output_path,
-        args.wall,
-        &args.compiler_flags,
-    )
-    .unwrap_or_else(|e| {
-        diagnostics::render_javac_errors(&e);
-        exit(1);
-    });
-    let compile_elapsed = compile_start.elapsed();
-
-    if !out_msg.is_empty() {
-        print!("{}", out_msg);
-    }
+fn save_default(toolchain: &Toolchain, config_path: &Path) -> Result<()> {
+    let new_config = Config {
+        jvm_path: PathBuf::from(toolchain.jvm.path.as_ref()),
+        javac_path: PathBuf::from(toolchain.javac.path.as_ref()),
+    };
+    config::write_json(&new_config, config_path)
+        .context("failed to save default")?;
+    println!("{}", info!("Config", "saved default toolchain:"));
     println!(
-        "{}",
-        info!(
-            "Compile",
-            "success → {} ({})",
-            out_dir.display(),
-            fmt_duration(compile_elapsed)
-        )
+        "  JVM:   {} — {}",
+        toolchain.jvm.version, toolchain.jvm.path
     );
-
-    if args.compile_only {
-        return;
-    }
-
-    match java::run(&toolchain.jvm, &out_dir, &class_name).await {
-        Ok(elapsed) => {
-            println!(
-                "{}",
-                info!("Run", "finished in {}", fmt_duration(elapsed))
-            );
-        }
-        Err(e) => {
-            eprintln!("{}", error!("Run failed: {}", e));
-            exit(1);
-        }
-    }
+    println!(
+        "  JavaC: {} — {}",
+        toolchain.javac.version, toolchain.javac.path
+    );
+    Ok(())
 }
 
 fn fmt_duration(d: std::time::Duration) -> String {
@@ -219,56 +291,54 @@ fn fmt_duration(d: std::time::Duration) -> String {
 /// - `--javac X` only:    use X for both javac and jvm
 /// - `--jvm Y` only:      use Y for jvm, config default for javac
 /// - neither:             use config defaults for both
-fn build_toolchain(args: &Args, config: &Config) -> Result<Toolchain, String> {
+fn build_toolchain(args: &Args, config: &Config) -> Result<Toolchain> {
     if args.javac.is_none() && args.jvm.is_none() {
         return toolchain_from_config(config);
     }
 
-    let jvms = find_jvm()?;
-    let javacs = find_javac()?;
+    let (jvms, javacs) = rayon::join(find_jvm, find_javac);
 
     let javac = match &args.javac {
         Some(q) => find_one_javac(&javacs, q)?,
-        None => {
-            // --jvm set but not --javac: keep the config javac unchanged
-            get_tool_info(config.javac_path.clone())
-                .map(|(ver, path)| Javac {
-                    version: ver.into(),
-                    path: path.into(),
-                })
-                .ok_or_else(|| {
-                    format!("Cannot read JavaC at {:?}", config.javac_path)
-                })?
-        }
+        None => javac_at(&config.javac_path)?,
     };
 
-    let jvm = match &args.jvm {
+    // --javac without --jvm: use the same query for the jvm
+    let jvm_query = args.jvm.as_deref().or(args.javac.as_deref());
+    let jvm = match jvm_query {
         Some(q) => find_one_jvm(&jvms, q)?,
-        None => {
-            // --javac set but not --jvm: use the same query for jvm
-            find_one_jvm(&jvms, args.javac.as_deref().unwrap())?
-        }
+        None => jvm_at(&config.jvm_path)?,
     };
 
     Ok(Toolchain { jvm, javac })
 }
 
-fn toolchain_from_config(config: &Config) -> Result<Toolchain, String> {
-    let (jvm_ver, jvm_path) = get_tool_info(config.jvm_path.clone())
-        .ok_or_else(|| format!("Cannot read JVM at {:?}", config.jvm_path))?;
-    let (javac_ver, javac_path) = get_tool_info(config.javac_path.clone())
-        .ok_or_else(|| {
-            format!("Cannot read JavaC at {:?}", config.javac_path)
-        })?;
+fn jvm_at(path: &Path) -> Result<Jvm> {
+    let (version, path) = get_tool_info(path)
+        .with_context(|| format!("cannot read JVM at {}", path.display()))?;
+    Ok(Jvm {
+        version: version.into(),
+        path: path.into(),
+    })
+}
+
+fn javac_at(path: &Path) -> Result<Javac> {
+    let (version, path) = get_tool_info(path)
+        .with_context(|| format!("cannot read JavaC at {}", path.display()))?;
+    Ok(Javac {
+        version: version.into(),
+        path: path.into(),
+    })
+}
+
+fn toolchain_from_config(config: &Config) -> Result<Toolchain> {
+    let (jvm, javac) = rayon::join(
+        || jvm_at(&config.jvm_path),
+        || javac_at(&config.javac_path),
+    );
     Ok(Toolchain {
-        jvm: Jvm {
-            version: jvm_ver.into(),
-            path: jvm_path.into(),
-        },
-        javac: Javac {
-            version: javac_ver.into(),
-            path: javac_path.into(),
-        },
+        jvm: jvm?,
+        javac: javac?,
     })
 }
 
@@ -278,47 +348,35 @@ fn setup_log() {
     env_logger::init();
 }
 
-fn setting_init() -> Result<PathBuf, String> {
-    let setting_path = default_setting_path!();
-
+fn setting_init() -> Result<PathBuf> {
+    let setting_path = config::setting_path()?;
     if setting_path.exists() {
-        let setting = Setting::read()
-            .map_err(|e| format!("Failed to read setting: {}", e))?;
-        if !setting.config_path.exists()
-            && let Some(parent) = setting.config_path.parent()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
+        let setting: Setting = config::read_json(&setting_path)
+            .context("failed to read setting")?;
         return Ok(setting.config_path);
     }
 
-    let def_config_path = default_config_path!();
-    if let Some(parent) = setting_path.parent()
-        && !parent.exists()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    Setting::write(Setting {
-        config_path: def_config_path.clone(),
-    })
-    .map_err(|e| e.to_string())?;
-    Ok(def_config_path)
+    let config_path = config::default_config_path()?;
+    config::write_json(
+        &Setting {
+            config_path: config_path.clone(),
+        },
+        &setting_path,
+    )?;
+    Ok(config_path)
 }
 
-fn config_init(config_path: &PathBuf) -> Result<Config, String> {
+fn config_init(config_path: &Path) -> Result<Config> {
     if config_path.exists() {
-        return Config::read(config_path);
+        return config::read_json(config_path);
     }
 
-    let javac_path = which_global("javac")
-        .map_err(|_| "Could not find 'javac' in PATH".to_string())?;
-    let jvm_path = which_global("java")
-        .map_err(|_| "Could not find 'java' in PATH".to_string())?;
-
     let config = Config {
-        jvm_path,
-        javac_path,
+        javac_path: which_global("javac")
+            .context("could not find 'javac' in PATH")?,
+        jvm_path: which_global("java")
+            .context("could not find 'java' in PATH")?,
     };
-    config.write(config_path)?;
+    config::write_json(&config, config_path)?;
     Ok(config)
 }

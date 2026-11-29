@@ -1,6 +1,6 @@
-use super::*;
-use serde::Deserialize;
-use serde::Serialize;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Config {
@@ -13,32 +13,33 @@ pub struct Setting {
     pub(crate) config_path: PathBuf,
 }
 
-impl Config {
-    pub fn read(path: &PathBuf) -> Result<Self, String> {
-        let content =
-            std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        serde_json::from_str(&content).map_err(|e| e.to_string())
-    }
-
-    pub fn write(&self, path: &PathBuf) -> Result<(), String> {
-        let content =
-            serde_json::to_string(&self).map_err(|e| e.to_string())?;
-        std::fs::write(path, content).map_err(|e| e.to_string())
-    }
+fn config_dir() -> Result<PathBuf> {
+    dirs::config_dir()
+        .map(|d| d.join("jrun"))
+        .context("cannot determine the config directory for this system")
 }
 
-impl Setting {
-    pub fn read() -> Result<Self, String> {
-        let path = default_setting_path!();
-        let content =
-            std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        serde_json::from_str(&content).map_err(|e| e.to_string())
-    }
+pub fn setting_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("setting.json"))
+}
 
-    pub fn write(setting: Setting) -> Result<(), String> {
-        let path = default_setting_path!();
-        let content =
-            serde_json::to_string(&setting).map_err(|e| e.to_string())?;
-        std::fs::write(path, content).map_err(|e| e.to_string())
+pub fn default_config_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("config.json"))
+}
+
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&content)
+        .with_context(|| format!("parsing {}", path.display()))
+}
+
+pub fn write_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
+    let content = serde_json::to_string(value)?;
+    std::fs::write(path, content)
+        .with_context(|| format!("writing {}", path.display()))
 }

@@ -1,15 +1,7 @@
 use owo_colors::OwoColorize;
 
-/// Colorizes JVM stderr output (uncaught exceptions, stack traces).
-pub fn colorize_runtime_stderr(output: &str) -> String {
-    output
-        .lines()
-        .map(colorize_stacktrace_line)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn colorize_stacktrace_line(line: &str) -> String {
+// Colorizes one line of JVM stderr (uncaught exceptions, stack traces)
+pub fn colorize_stacktrace_line(line: &str) -> String {
     let trimmed = line.trim_start();
     let indent = &line[..line.len() - trimmed.len()];
 

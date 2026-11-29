@@ -3,5 +3,6 @@
 /.out
 .DS_Store
 test/build/
+*.class
 .xmake/
 profile.json.gz

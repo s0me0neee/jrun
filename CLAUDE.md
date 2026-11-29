@@ -26,7 +26,17 @@ cargo run -- --javac 21 <file.java>
 cargo run -- --javac 21 --jvm 17 <file.java>   # split compiler/runtime
 cargo run -- --jvm 17 <file.java>               # config javac, explicit jvm
 
-# Override output directory for .class files
+# Several files or a directory; --main picks the entry class when >1 has main
+cargo run -- src/ --main App
+
+# Pass program arguments after --
+cargo run -- Main.java -- arg1 arg2
+
+# Rebuild + rerun on every .java change; --force ignores the up-to-date check
+cargo run -- --watch Main.java
+cargo run -- --force Main.java
+
+# Override output directory for .class files (default: current dir)
 cargo run -- --output <dir> <file.java>
 
 # Enable all warnings and treat them as errors (-Xlint:all -Werror)
@@ -40,7 +50,10 @@ cargo run -- --javac 21 --set-default
 cargo fmt
 
 # Lint
-cargo clippy
+cargo clippy --all-targets
+
+# Tests (tests/cli.rs runs end-to-end and skips itself if no JDK is on PATH)
+cargo test
 ```
 
 `RUST_LOG=info` is set in `.env` and loaded at startup via `dotenvy`. Log output is controlled by the standard `RUST_LOG` env var.
@@ -49,27 +62,35 @@ cargo clippy
 
 ### Entry point and startup (`src/main.rs`)
 
-`main()` runs two initialization steps before doing any work:
-1. **`setting_init()`** — reads or creates `setting.json` (via `default_setting_path!()` macro → `~/.config/jrun/setting.json` on Linux/macOS). `Setting` holds only one field: the path to `config.json`.
-2. **`config_init(path)`** — reads or creates `config.json` at the path from `setting.json`. `Config` stores the resolved paths to the default `java` and `javac` executables (detected from `$PATH` on first run via `which`).
+Errors are `anyhow::Result` throughout; `main()` prints them and exits with the code `real_main` returns (the Java program's exit code on a run). `main()` also races `real_main` against SIGTERM so dropping it kills any child via `kill_on_drop`.
+
+Startup:
+1. **`setting_init()`** — reads or creates `setting.json` (`config::setting_path()` → `<config_dir>/jrun/setting.json`). `Setting` holds only the path to `config.json`.
+2. **`config_init(path)`** — reads or creates `config.json`. `Config` stores the default `java`/`javac` paths (detected from `$PATH` on first run via `which`).
+
+`build_and_run(inputs, job)` is the per-build pipeline (also driven by watch mode): collect sources → pick entry class → compile (or skip if up to date) → run.
 
 ### Config layer (`src/config.rs`)
 
-Two structs serialized/deserialized as JSON:
-- `Setting` — pointer to the config file location.
-- `Config` — actual paths to `jvm_path` and `javac_path`.
-
-Both use `serde_json` for I/O; no schema migration exists yet.
+`Setting` and `Config` structs plus `read_json`/`write_json` helpers (`write_json` creates parent dirs). No schema migration exists yet.
 
 ### Toolchain discovery (`src/versions.rs`)
 
-- `find_jvm()` / `find_javac()` — call `which::which_all_global` to find every `java`/`javac` on `$PATH`, then probe each with `--version` to get the version string.
-- `query()` — resolves a user-supplied version string or path to a concrete `Toolchain`. Matching is done by exact path, then by version prefix (e.g. `"21"` matches `"21.0.2"`).
+- `find_jvm()` / `find_javac()` — collect candidates from `$PATH`, `$JAVA_HOME/bin`, and well-known JDK roots (`/Library/Java/JavaVirtualMachines`, `/usr/lib/jvm`, Homebrew `opt/openjdk*`, SDKMAN, `~/.jdks`, asdf, mise, Windows Program Files), dedupe by canonical path, then probe each in parallel (rayon) with `-version` (works on Java 8, unlike `--version`).
+- `find_one_jvm` / `find_one_javac` — match by exact path, then version prefix (`"21"` → `"21.0.2"`), then bare major version (`"8"` → `"1.8.0_301"`).
 - `list_available()` — prints discovered tools grouped by version.
+
+### Sources and entry class (`src/sources.rs`)
+
+`collect(inputs)` accepts `.java` files and directories (walked recursively with `walkdir`). `entry_class` returns `--main` if given; otherwise exactly one source must contain a main method (regex on comment-stripped source, also matching Java 25 instance `void main()`), else it errors.
 
 ### Compilation and execution (`src/java.rs`)
 
-`compile(&toolchain, path, outpath, wall)` invokes `javac` via `duct::cmd!`. Output defaults to a `build/` subdirectory next to the source file. When `wall` is true, adds `-Xlint:all -Werror` flags. `run(jvm, class_dir, class_name)` is `async` (tokio), invokes the JVM with `-cp <class_dir> <class_name>`, streams stdout/stderr live, and returns the wall-clock `Duration` on success. Runtime stderr is passed through `pretty::colorize_runtime_stderr`.
+`compile(&CompileJob, entry, force)` runs `javac -d <out_dir>` via `tokio::process` (out dir defaults to the cwd). It skips work when a stamp file in `<cache_dir>/jrun/` matches the fingerprint (javac path, `-W`, `--cf` flags, source list), is newer than every source, and the entry `.class` exists. `run(jvm, class_dir, class, args)` inherits stdin/stdout, pipes stderr through `pretty::colorize_stacktrace_line` line by line, and returns `(exit_code, Duration)`. Ctrl-C during a run is left to the JVM (shutdown hooks run).
+
+### Watch mode (`src/watch.rs`)
+
+Uses `notify-debouncer-mini` (200 ms) on each input dir, or a file's parent dir, filtered to `.java` events. A change mid-build/mid-run drops the `build_and_run` future, killing the child; Ctrl-C exits watch.
 
 ### Diagnostics (`src/diagnostics.rs`)
 
@@ -77,11 +98,7 @@ Both use `serde_json` for I/O; no schema migration exists yet.
 
 ### Runtime output colorization (`src/pretty.rs`)
 
-`colorize_runtime_stderr(output)` colorizes JVM exception output line-by-line: exception headers are bold red, stack frames are cyan/yellow, "... N more" lines are dimmed.
-
-### File validation (`src/file.rs`)
-
-`validate_file()` checks that the path exists, is not a directory, and has a `.java` extension. Also defines the `default_setting_path!` and `default_config_path!` macros used across modules.
+`colorize_stacktrace_line(line)` colorizes one line of JVM stderr: exception headers are bold red, stack frames are cyan/yellow, "... N more" lines are dimmed.
 
 ### Logging macros (`src/log.rs`)
 
@@ -89,5 +106,6 @@ Three macros — `error!`, `warning!`, `info!` — that format colored terminal 
 
 ## Known limitations
 
-- Class name for `java::run` is derived from the source filename stem. Java requires the public class name to match the filename, so this works for standard files but not for packages or multi-class files where the entry point differs from the filename.
-- `java::run` captures all stdout/stderr after the process exits rather than streaming live — output appears in one block at the end.
+- The entry class name is the source filename stem; files with a `package` declaration need `--main pkg.Class`.
+- The up-to-date check doesn't notice deleted non-entry `.class` files; use `--force`.
+- Stderr lines without a trailing newline (e.g. prompts via `System.err.print`) appear only once the line ends.

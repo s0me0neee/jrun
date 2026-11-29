@@ -21,6 +21,13 @@ struct Diagnostic {
 /// followed by a rustc-style summary line.
 pub fn render_javac_errors(output: &str) {
     let diagnostics = parse(output);
+    // e.g. "error: invalid flag: -Xbogus" has no file location to render
+    if !diagnostics
+        .iter()
+        .any(|d| matches!(d.severity, Severity::Error))
+    {
+        eprint!("{}", output);
+    }
 
     let errors: usize = diagnostics
         .iter()
@@ -213,4 +220,53 @@ fn byte_offset(source: &str, line: usize, col: usize) -> usize {
         .map(|l| l.len() + 1)
         .sum::<usize>()
         + col
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const JAVAC_OUT: &str = r#"Bad.java:2: error: incompatible types: String cannot be converted to int
+  void f() { int x = "s"; undefinedVar++; }
+                     ^
+Bad.java:2: error: cannot find symbol
+  void f() { int x = "s"; undefinedVar++; }
+                          ^^^
+  symbol:   variable undefinedVar
+  location: class Bad
+Note: Bad.java uses unchecked or unsafe operations.
+Other.java:7: warning: [rawtypes] found raw type: List
+2 errors
+1 warning"#;
+
+    #[test]
+    fn parses_javac_diagnostics() {
+        let d = parse(JAVAC_OUT);
+        assert_eq!(d.len(), 3);
+
+        assert!(matches!(d[0].severity, Severity::Error));
+        assert_eq!((d[0].file.as_str(), d[0].line), ("Bad.java", 2));
+        assert_eq!((d[0].col, d[0].span_len), (21, 1));
+        assert!(d[0].message.starts_with("incompatible types"));
+
+        assert_eq!((d[1].col, d[1].span_len), (26, 3));
+        assert_eq!(d[1].details.len(), 2);
+        assert!(d[1].details[0].starts_with("symbol:"));
+
+        assert!(matches!(d[2].severity, Severity::Warning));
+        assert_eq!((d[2].file.as_str(), d[2].line), ("Other.java", 7));
+    }
+
+    #[test]
+    fn ignores_non_java_headers() {
+        assert!(parse_header("foo.txt:3: error: nope").is_none());
+        assert!(parse_header("Bad.java:0: error: nope").is_none());
+        assert!(parse_header("error: invalid flag: -Xbogus").is_none());
+    }
+
+    #[test]
+    fn byte_offsets() {
+        assert_eq!(byte_offset("ab\ncde\nf", 2, 1), 4);
+        assert_eq!(byte_offset("ab\ncde\nf", 3, 0), 7);
+    }
 }

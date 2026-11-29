@@ -12,97 +12,246 @@ pub struct Javac {
     pub(crate) path: Arc<str>,
 }
 
-use crate::{info, versions::Toolchain};
-use duct::cmd;
+use crate::{info, pretty};
+use anyhow::{Context, Result};
 use owo_colors::OwoColorize;
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
 
-pub fn compile(
-    toolchain: &Toolchain,
-    path: PathBuf,
-    outpath: Option<PathBuf>,
-    wall: bool,
-    extra_flags: &[String],
-) -> Result<(String, PathBuf), String> {
-    let javac = &toolchain.javac;
-    println!("{}", info!("Compile", "using javac {}", &javac.version));
+pub struct CompileJob<'a> {
+    pub javac: &'a Javac,
+    pub sources: &'a [PathBuf],
+    pub out_dir: &'a Path,
+    pub wall: bool,
+    pub extra_flags: &'a [String],
+}
 
-    let output_path = outpath.unwrap_or_else(|| {
-        path.parent()
-            .map(|p| p.join("build"))
-            .unwrap_or_else(|| PathBuf::from(".out"))
-    });
+pub enum Compiled {
+    Fresh { log: String },
+    UpToDate,
+    Failed { log: String },
+}
 
-    if !output_path.exists() {
-        std::fs::create_dir_all(&output_path).map_err(|e| e.to_string())?;
+pub async fn compile(
+    job: &CompileJob<'_>,
+    entry: Option<&str>,
+    force: bool,
+) -> Result<Compiled> {
+    if !force && is_up_to_date(job, entry) {
+        return Ok(Compiled::UpToDate);
     }
+    println!("{}", info!("Compile", "using javac {}", &job.javac.version));
 
-    let mut argv: Vec<&std::ffi::OsStr> =
-        vec!["-d".as_ref(), output_path.as_os_str(), path.as_os_str()];
-    if wall {
-        argv.push("-Xlint:all".as_ref());
-        argv.push("-Werror".as_ref());
+    std::fs::create_dir_all(job.out_dir).with_context(|| {
+        format!("creating output dir {}", job.out_dir.display())
+    })?;
+
+    let mut cmd = Command::new(job.javac.path.as_ref());
+    cmd.arg("-d").arg(job.out_dir);
+    if job.wall {
+        cmd.args(["-Xlint:all", "-Werror"]);
     }
-    for flag in extra_flags {
-        argv.push(flag.as_ref());
-    }
-    let expr = cmd(javac.path.as_ref(), &argv);
+    let output = cmd
+        .args(job.extra_flags)
+        .args(job.sources)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .with_context(|| format!("running {}", job.javac.path))?;
 
-    let output = expr
-        .stderr_to_stdout()
-        .stdout_capture()
-        .unchecked()
-        .run()
-        .map_err(|e| e.to_string())?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
+    log.push_str(&String::from_utf8_lossy(&output.stderr));
     if output.status.success() {
-        Ok((stdout, output_path))
+        write_stamp(job);
+        Ok(Compiled::Fresh { log })
     } else {
-        Err(stdout)
+        clear_stamp(job.out_dir);
+        Ok(Compiled::Failed { log })
     }
 }
 
-/// Runs the compiled class, captures output, and pretty-prints it.
-/// Returns the wall-clock duration of the process on success.
+// Inputs that change the produced bytecode; a mismatch forces a rebuild
+fn fingerprint(job: &CompileJob) -> String {
+    let mut s = format!(
+        "javac={}\nwall={}\nflags={:?}\n",
+        job.javac.path, job.wall, job.extra_flags
+    );
+    for src in job.sources {
+        s.push_str(&src.to_string_lossy());
+        s.push('\n');
+    }
+    s
+}
+
+fn stamp_path(out_dir: &Path) -> Option<PathBuf> {
+    let canonical = out_dir.canonicalize().ok()?;
+    let mut h = DefaultHasher::new();
+    canonical.hash(&mut h);
+    Some(
+        dirs::cache_dir()?
+            .join("jrun")
+            .join(format!("{:016x}.stamp", h.finish())),
+    )
+}
+
+fn mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn is_up_to_date(job: &CompileJob, entry: Option<&str>) -> bool {
+    let Some(stamp) = stamp_path(job.out_dir) else {
+        return false;
+    };
+    let Ok(recorded) = std::fs::read_to_string(&stamp) else {
+        return false;
+    };
+    let Some(stamp_time) = mtime(&stamp) else {
+        return false;
+    };
+    let sources_older = job
+        .sources
+        .iter()
+        .all(|s| mtime(s).is_some_and(|t| t <= stamp_time));
+    let entry_exists = entry.is_none_or(|class| {
+        job.out_dir
+            .join(format!("{}.class", class.replace('.', "/")))
+            .is_file()
+    });
+    recorded == fingerprint(job) && sources_older && entry_exists
+}
+
+fn write_stamp(job: &CompileJob) {
+    // Best-effort: a missing stamp only costs a recompile next time
+    if let Some(stamp) = stamp_path(job.out_dir) {
+        if let Some(parent) = stamp.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(stamp, fingerprint(job));
+    }
+}
+
+fn clear_stamp(out_dir: &Path) {
+    if let Some(stamp) = stamp_path(out_dir) {
+        let _ = std::fs::remove_file(stamp);
+    }
+}
+
 pub async fn run(
     jvm: &Jvm,
     class_dir: &Path,
     class_name: &str,
-) -> Result<Duration, String> {
-    use crate::pretty;
-    use std::process::Stdio;
-
+    program_args: &[String],
+) -> Result<(i32, Duration)> {
     println!("{}", info!("Run", "using jvm {}", &jvm.version));
 
     let start = tokio::time::Instant::now();
-
-    let output = tokio::process::Command::new(jvm.path.as_ref())
-        .args(["-cp", &class_dir.to_string_lossy(), class_name])
-        .stdout(Stdio::piped())
+    let mut child = Command::new(jvm.path.as_ref())
+        .arg("-cp")
+        .arg(class_dir)
+        .arg(class_name)
+        .args(program_args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
         .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("starting {}", jvm.path))?;
 
-    let elapsed = start.elapsed();
+    // stderr is piped only so stack traces can be colorized line by line
+    let stderr = child.stderr.take();
+    let pump = async {
+        if let Some(stderr) = stderr {
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::new();
+            while reader.read_until(b'\n', &mut buf).await? > 0 {
+                let line = String::from_utf8_lossy(&buf);
+                let line = line.trim_end_matches(['\n', '\r']);
+                eprintln!("{}", pretty::colorize_stacktrace_line(line));
+                buf.clear();
+            }
+        }
+        anyhow::Ok(())
+    };
+    let wait = async {
+        // Ctrl-C reaches the JVM too; let it exit (and run shutdown hooks)
+        loop {
+            tokio::select! {
+                status = child.wait() => return status,
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        }
+    };
+    let (pumped, status) = tokio::join!(pump, wait);
+    pumped?;
+    Ok((exit_code(status?), start.elapsed()))
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !stdout.is_empty() {
-        print!("{}", stdout);
+#[cfg(unix)]
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    // Shell convention for signal deaths: 128 + signal number
+    status
+        .code()
+        .or_else(|| status.signal().map(|s| 128 + s))
+        .unwrap_or(1)
+}
+
+#[cfg(not(unix))]
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    status.code().unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn javac() -> Javac {
+        Javac {
+            version: "21".into(),
+            path: "/fake/javac".into(),
+        }
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stderr.is_empty() {
-        eprintln!("{}", pretty::colorize_runtime_stderr(stderr.trim_end()));
-    }
+    #[test]
+    fn stamp_tracks_sources_and_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("A.java");
+        std::fs::write(&src, "class A {}").unwrap();
+        std::fs::write(dir.path().join("A.class"), "").unwrap();
+        let sources = vec![src.clone()];
+        let javac = javac();
+        let mut job = CompileJob {
+            javac: &javac,
+            sources: &sources,
+            out_dir: dir.path(),
+            wall: false,
+            extra_flags: &[],
+        };
 
-    if output.status.success() {
-        Ok(elapsed)
-    } else {
-        Err(format!("process exited with {}", output.status))
+        assert!(!is_up_to_date(&job, Some("A")));
+        write_stamp(&job);
+        assert!(is_up_to_date(&job, Some("A")));
+        assert!(!is_up_to_date(&job, Some("Missing")));
+
+        job.wall = true;
+        assert!(!is_up_to_date(&job, Some("A")));
+        job.wall = false;
+
+        // Bump the source mtime past the stamp
+        let later = SystemTime::now() + Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert!(!is_up_to_date(&job, Some("A")));
+
+        clear_stamp(dir.path());
     }
 }
