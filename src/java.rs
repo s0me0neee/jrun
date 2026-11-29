@@ -25,6 +25,7 @@ pub fn compile(
     path: PathBuf,
     outpath: Option<PathBuf>,
     wall: bool,
+    extra_flags: &[String],
 ) -> Result<(String, PathBuf), String> {
     let javac = &toolchain.javac;
     println!("{}", info!("Compile", "using javac {}", &javac.version));
@@ -39,11 +40,16 @@ pub fn compile(
         std::fs::create_dir_all(&output_path).map_err(|e| e.to_string())?;
     }
 
-    let expr = if wall {
-        cmd!(javac.path.as_ref(), "-d", &output_path, &path, "-Xlint:all", "-Werror")
-    } else {
-        cmd!(javac.path.as_ref(), "-d", &output_path, &path)
-    };
+    let mut argv: Vec<&std::ffi::OsStr> =
+        vec!["-d".as_ref(), output_path.as_os_str(), path.as_os_str()];
+    if wall {
+        argv.push("-Xlint:all".as_ref());
+        argv.push("-Werror".as_ref());
+    }
+    for flag in extra_flags {
+        argv.push(flag.as_ref());
+    }
+    let expr = cmd(javac.path.as_ref(), &argv);
 
     let output = expr
         .stderr_to_stdout()
@@ -62,7 +68,11 @@ pub fn compile(
 
 /// Runs the compiled class, captures output, and pretty-prints it.
 /// Returns the wall-clock duration of the process on success.
-pub async fn run(jvm: &Jvm, class_dir: &Path, class_name: &str) -> Result<Duration, String> {
+pub async fn run(
+    jvm: &Jvm,
+    class_dir: &Path,
+    class_name: &str,
+) -> Result<Duration, String> {
     use crate::pretty;
     use std::process::Stdio;
 

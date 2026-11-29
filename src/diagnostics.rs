@@ -22,8 +22,14 @@ struct Diagnostic {
 pub fn render_javac_errors(output: &str) {
     let diagnostics = parse(output);
 
-    let errors: usize = diagnostics.iter().filter(|d| matches!(d.severity, Severity::Error)).count();
-    let warnings: usize = diagnostics.iter().filter(|d| matches!(d.severity, Severity::Warning)).count();
+    let errors: usize = diagnostics
+        .iter()
+        .filter(|d| matches!(d.severity, Severity::Error))
+        .count();
+    let warnings: usize = diagnostics
+        .iter()
+        .filter(|d| matches!(d.severity, Severity::Warning))
+        .count();
 
     for diag in &diagnostics {
         print_diagnostic(diag);
@@ -40,10 +46,18 @@ fn print_summary(errors: usize, warnings: usize) {
     // Build the "aborting due to N previous error(s)[; N warning(s)]" line
     let mut parts = Vec::new();
     if errors > 0 {
-        parts.push(format!("{} previous {}", errors, if errors == 1 { "error" } else { "errors" }));
+        parts.push(format!(
+            "{} previous {}",
+            errors,
+            if errors == 1 { "error" } else { "errors" }
+        ));
     }
     if warnings > 0 {
-        parts.push(format!("{} previous {}", warnings, if warnings == 1 { "warning" } else { "warnings" }));
+        parts.push(format!(
+            "{} previous {}",
+            warnings,
+            if warnings == 1 { "warning" } else { "warnings" }
+        ));
     }
 
     let msg = format!("aborting due to {}", parts.join("; "));
@@ -72,8 +86,11 @@ fn parse(output: &str) -> Vec<Diagnostic> {
                 if i < lines.len() && lines[i].trim_start().starts_with('^') {
                     let ptr = lines[i];
                     diag.col = ptr.find('^').unwrap_or(0);
-                    diag.span_len =
-                        ptr[diag.col..].chars().take_while(|&c| c == '^').count().max(1);
+                    diag.span_len = ptr[diag.col..]
+                        .chars()
+                        .take_while(|&c| c == '^')
+                        .count()
+                        .max(1);
                     i += 1;
                 }
                 // Detail lines: "symbol: ...", "location: ..."
@@ -154,8 +171,12 @@ fn print_diagnostic(diag: &Diagnostic) {
     // Show path relative to cwd so diagnostics read as "Foo.java:4" not "/abs/path/Foo.java:4"
     let rel = std::env::current_dir()
         .ok()
-        .and_then(|cwd| std::path::Path::new(&diag.file).strip_prefix(&cwd).ok()
-            .map(|p| p.to_string_lossy().into_owned()))
+        .and_then(|cwd| {
+            std::path::Path::new(&diag.file)
+                .strip_prefix(&cwd)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
         .unwrap_or_else(|| diag.file.clone());
     let file_id = rel.as_str();
 
@@ -186,5 +207,10 @@ fn print_diagnostic(diag: &Diagnostic) {
 /// Converts a 1-indexed line number and 0-indexed byte column into a byte
 /// offset from the start of the source string.
 fn byte_offset(source: &str, line: usize, col: usize) -> usize {
-    source.lines().take(line - 1).map(|l| l.len() + 1).sum::<usize>() + col
+    source
+        .lines()
+        .take(line - 1)
+        .map(|l| l.len() + 1)
+        .sum::<usize>()
+        + col
 }

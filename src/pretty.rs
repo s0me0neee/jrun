@@ -2,7 +2,11 @@ use owo_colors::OwoColorize;
 
 /// Colorizes JVM stderr output (uncaught exceptions, stack traces).
 pub fn colorize_runtime_stderr(output: &str) -> String {
-    output.lines().map(colorize_stacktrace_line).collect::<Vec<_>>().join("\n")
+    output
+        .lines()
+        .map(colorize_stacktrace_line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn colorize_stacktrace_line(line: &str) -> String {
@@ -39,7 +43,13 @@ fn colorize_stack_frame(indent: &str, frame: &str) -> String {
     if let Some(paren) = frame.rfind('(') {
         let class_method = &frame[..paren];
         let file_loc = &frame[paren..];
-        format!("{}{}{}{}",indent.dimmed(), "at ".dimmed(), class_method.cyan(), file_loc.yellow())
+        format!(
+            "{}{}{}{}",
+            indent.dimmed(),
+            "at ".dimmed(),
+            class_method.cyan(),
+            file_loc.yellow()
+        )
     } else {
         format!("{}{}{}", indent.dimmed(), "at ".dimmed(), frame.cyan())
     }

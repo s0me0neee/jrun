@@ -35,14 +35,20 @@ fn find_tool(tool: &str) -> Vec<(String, String)> {
 pub fn find_jvm() -> Result<Vec<Jvm>, String> {
     Ok(find_tool("java")
         .into_iter()
-        .map(|(version, path)| Jvm { version: version.into(), path: path.into() })
+        .map(|(version, path)| Jvm {
+            version: version.into(),
+            path: path.into(),
+        })
         .collect())
 }
 
 pub fn find_javac() -> Result<Vec<Javac>, String> {
     Ok(find_tool("javac")
         .into_iter()
-        .map(|(version, path)| Javac { version: version.into(), path: path.into() })
+        .map(|(version, path)| Javac {
+            version: version.into(),
+            path: path.into(),
+        })
         .collect())
 }
 
@@ -55,7 +61,9 @@ pub fn find_one_jvm(jvms: &[Jvm], query: &str) -> Result<Jvm, String> {
 pub fn find_one_javac(javacs: &[Javac], query: &str) -> Result<Javac, String> {
     resolve(javacs, query, |j| &j.version, |j| &j.path)
         .cloned()
-        .ok_or_else(|| format!("No JavaC matching '{}' (is it in PATH?)", query))
+        .ok_or_else(|| {
+            format!("No JavaC matching '{}' (is it in PATH?)", query)
+        })
 }
 
 pub fn list_available() -> Result<(), String> {
@@ -64,11 +72,17 @@ pub fn list_available() -> Result<(), String> {
 
     println!("{}", crate::info!("Version", "JVM versions:"));
     print_grouped(
-        &jvms.iter().map(|j| (j.version.as_ref(), j.path.as_ref())).collect::<Vec<_>>(),
+        &jvms
+            .iter()
+            .map(|j| (j.version.as_ref(), j.path.as_ref()))
+            .collect::<Vec<_>>(),
     );
     println!("\n{}", crate::info!("Version", "JavaC versions:"));
     print_grouped(
-        &javacs.iter().map(|j| (j.version.as_ref(), j.path.as_ref())).collect::<Vec<_>>(),
+        &javacs
+            .iter()
+            .map(|j| (j.version.as_ref(), j.path.as_ref()))
+            .collect::<Vec<_>>(),
     );
     Ok(())
 }
@@ -113,7 +127,8 @@ fn resolve<'a, T>(
         entries.iter().find(|e| {
             let v = get_v(e);
             v == query
-                || (v.starts_with(query) && v.as_bytes().get(query.len()) == Some(&b'.'))
+                || (v.starts_with(query)
+                    && v.as_bytes().get(query.len()) == Some(&b'.'))
         })
     })
 }

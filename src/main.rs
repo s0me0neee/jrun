@@ -49,6 +49,19 @@ struct Args {
     /// Enable all warnings and treat them as errors (-Xlint:all -Werror)
     #[arg(short = 'W', long = "wall")]
     wall: bool,
+
+    /// Compile only; do not run the resulting class file
+    #[arg(short = 'c', long = "compile-only")]
+    compile_only: bool,
+
+    /// Extra flags to pass directly to javac (e.g. --cf -source --cf 21)
+    #[arg(
+        long = "cf",
+        value_name = "FLAG",
+        num_args = 1,
+        allow_hyphen_values = true
+    )]
+    compiler_flags: Vec<String>,
 }
 
 #[tokio::main]
@@ -147,12 +160,17 @@ async fn main() {
     }
 
     let compile_start = std::time::Instant::now();
-    let (out_msg, out_dir) =
-        java::compile(&toolchain, target_path, output_path, args.wall)
-            .unwrap_or_else(|e| {
-                diagnostics::render_javac_errors(&e);
-                exit(1);
-            });
+    let (out_msg, out_dir) = java::compile(
+        &toolchain,
+        target_path,
+        output_path,
+        args.wall,
+        &args.compiler_flags,
+    )
+    .unwrap_or_else(|e| {
+        diagnostics::render_javac_errors(&e);
+        exit(1);
+    });
     let compile_elapsed = compile_start.elapsed();
 
     if !out_msg.is_empty() {
@@ -167,6 +185,10 @@ async fn main() {
             fmt_duration(compile_elapsed)
         )
     );
+
+    if args.compile_only {
+        return;
+    }
 
     match java::run(&toolchain.jvm, &out_dir, &class_name).await {
         Ok(elapsed) => {
