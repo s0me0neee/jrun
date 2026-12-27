@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -40,6 +41,55 @@ pub fn write_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     let content = serde_json::to_string(value)?;
-    std::fs::write(path, content)
+    replace_file(path, content.as_bytes())
         .with_context(|| format!("writing {}", path.display()))
+}
+
+// Rename into place so a concurrent jrun never reads a half-written file
+fn replace_file(path: &Path, content: &[u8]) -> Result<()> {
+    // Write through symlinked configs instead of replacing the link
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let dir = path.parent().context("path has no parent")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(content)?;
+    tmp.persist(&path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_writes_are_never_seen_half_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jrun/setting.json");
+        let setting = Setting {
+            config_path: "config.json".into(),
+        };
+        write_json(&setting, &path).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..200 {
+                        write_json(&setting, &path).unwrap();
+                        read_json::<Setting>(&path).unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_through_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) =
+            (dir.path().join("real.json"), dir.path().join("link.json"));
+        std::fs::write(&real, "{}").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_json(&vec![1], &link).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "[1]");
+    }
 }
