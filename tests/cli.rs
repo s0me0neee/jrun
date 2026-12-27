@@ -53,10 +53,27 @@ public class Echo {
     let stdout = text(&out.stdout);
     assert!(stdout.contains("args=a,b c in=hello"), "{stdout}");
     assert_eq!(out.status.code(), Some(3));
-    // .class lands in the working directory by default
-    assert!(dir.path().join("Echo.class").is_file());
+    // A single-file run builds in a temp dir and leaves nothing behind
+    assert!(!dir.path().join("Echo.class").exists());
+}
 
-    let again = jrun(dir.path(), &["Echo.java", "--", "x"], "y\n");
+#[test]
+fn explicit_output_dir_keeps_classes_and_skips_rebuilds() {
+    if !has_jdk() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Hi.java"),
+        "class Hi { public static void main(String[] a) { System.out.println(\"hi\"); } }",
+    )
+    .unwrap();
+
+    let out = jrun(dir.path(), &["Hi.java", "-o", "out"], "");
+    assert!(text(&out.stdout).contains("hi"), "{}", text(&out.stderr));
+    assert!(dir.path().join("out/Hi.class").is_file());
+
+    let again = jrun(dir.path(), &["Hi.java", "-o", "out"], "");
     assert!(text(&again.stdout).contains("up to date"));
 }
 

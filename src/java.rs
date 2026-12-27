@@ -12,7 +12,7 @@ pub struct Javac {
     pub(crate) path: Arc<str>,
 }
 
-use crate::{info, pretty};
+use crate::{diagnostics, info, pretty};
 use anyhow::{Context, Result};
 use owo_colors::OwoColorize;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -28,6 +28,8 @@ pub struct CompileJob<'a> {
     pub out_dir: &'a Path,
     pub wall: bool,
     pub extra_flags: &'a [String],
+    // Off for throwaway out dirs, whose stamps would never match again
+    pub stamped: bool,
 }
 
 pub enum Compiled {
@@ -41,7 +43,7 @@ pub async fn compile(
     entry: Option<&str>,
     force: bool,
 ) -> Result<Compiled> {
-    if !force && is_up_to_date(job, entry) {
+    if job.stamped && !force && is_up_to_date(job, entry) {
         return Ok(Compiled::UpToDate);
     }
     println!("{}", info!("Compile", "using javac {}", &job.javac.version));
@@ -56,6 +58,7 @@ pub async fn compile(
         cmd.args(["-Xlint:all", "-Werror"]);
     }
     let output = cmd
+        .args(diagnostics::JAVAC_FLAGS)
         .args(job.extra_flags)
         .args(job.sources)
         .stdin(Stdio::null())
@@ -67,10 +70,14 @@ pub async fn compile(
     let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
     log.push_str(&String::from_utf8_lossy(&output.stderr));
     if output.status.success() {
-        write_stamp(job);
+        if job.stamped {
+            write_stamp(job);
+        }
         Ok(Compiled::Fresh { log })
     } else {
-        clear_stamp(job.out_dir);
+        if job.stamped {
+            clear_stamp(job.out_dir);
+        }
         Ok(Compiled::Failed { log })
     }
 }
@@ -231,6 +238,7 @@ mod tests {
             out_dir: dir.path(),
             wall: false,
             extra_flags: &[],
+            stamped: true,
         };
 
         assert!(!is_up_to_date(&job, Some("A")));

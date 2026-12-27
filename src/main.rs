@@ -32,7 +32,8 @@ struct Args {
     )]
     inputs: Vec<PathBuf>,
 
-    /// Output directory for compiled .class files [default: current dir]
+    /// Output directory for .class files [default: a temp dir when running a
+    /// single file, else the current dir]
     #[arg(short, long, value_name = "DIR")]
     output: Option<PathBuf>,
 
@@ -89,6 +90,7 @@ struct Args {
 pub struct Job {
     toolchain: Toolchain,
     out_dir: PathBuf,
+    temp_out: bool,
     wall: bool,
     compiler_flags: Vec<String>,
     main: Option<String>,
@@ -151,13 +153,29 @@ async fn real_main(args: Args) -> Result<i32> {
 
     warn_version_mismatch(&toolchain);
 
+    // Like `go run`: a single file run leaves nothing behind; the dir is
+    // removed when `temp_dir` drops at the end of real_main
+    let single_file_run = !args.compile_only
+        && args.inputs.len() == 1
+        && args.inputs[0].is_file();
+    let mut temp_dir = None;
     let out_dir = match args.output {
         Some(dir) => std::path::absolute(dir)?,
+        None if single_file_run => temp_dir
+            .insert(
+                tempfile::Builder::new()
+                    .prefix("jrun-")
+                    .tempdir()
+                    .context("creating temp output dir")?,
+            )
+            .path()
+            .to_path_buf(),
         None => std::env::current_dir().context("reading current dir")?,
     };
     let job = Job {
         toolchain,
         out_dir,
+        temp_out: temp_dir.is_some(),
         wall: args.wall,
         compiler_flags: args.compiler_flags,
         main: args.main,
@@ -187,11 +205,12 @@ pub async fn build_and_run(inputs: &[PathBuf], job: &Job) -> Result<i32> {
         out_dir: &job.out_dir,
         wall: job.wall,
         extra_flags: &job.compiler_flags,
+        stamped: !job.temp_out,
     };
     let start = std::time::Instant::now();
     match java::compile(&compile_job, entry.as_deref(), job.force).await? {
         Compiled::Failed { log } => {
-            diagnostics::render_javac_errors(&log);
+            diagnostics::render(&log);
             return Ok(1);
         }
         Compiled::UpToDate => {
@@ -202,14 +221,18 @@ pub async fn build_and_run(inputs: &[PathBuf], job: &Job) -> Result<i32> {
         }
         Compiled::Fresh { log } => {
             if !log.is_empty() {
-                print!("{}", log);
+                diagnostics::render(&log);
             }
             println!(
                 "{}",
                 info!(
                     "Compile",
                     "success → {} ({})",
-                    job.out_dir.display(),
+                    if job.temp_out {
+                        "temp dir".into()
+                    } else {
+                        job.out_dir.display().to_string()
+                    },
                     fmt_duration(start.elapsed())
                 )
             );

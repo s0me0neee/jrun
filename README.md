@@ -41,7 +41,8 @@ $ jrun src/ --main App
 # Rebuild and rerun on every .java change
 $ jrun --watch Main.java
 
-# Override the output directory for .class files (default: current dir)
+# Override the output directory for .class files (default: a temp dir, removed
+# afterwards, when running a single file; otherwise the current dir)
 $ jrun --output /tmp/classes Main.java
 
 # Compile only, or force a rebuild even if the output is up to date
@@ -68,7 +69,7 @@ $ jrun --javac 21 --set-default
 ```bash
 $ jrun --javac 25 --jvm 25 -W test/StackTraceTest.java
 [Compile] using javac 25.0.2
-[Compile] success → /home/me/jrun (247.3ms)
+[Compile] success → temp dir (247.3ms)
 [Run] using jvm 25.0.2
 Starting stack trace test...
 Program finished.
@@ -92,14 +93,14 @@ Error: ';' expected
     │
  11 │     private static final String MESSAGE = "Hello World" // Missing semicolon
     │                                                        ┬
-    │                                                        ╰── ';' expected
+    │                                                        ╰── expected `;`
 ────╯
 Error: ';' expected
     ╭─[ test/ErrorTest.java:13:22 ]
     │
  13 │     String name = "test" // Missing semicolon
     │                         ┬
-    │                         ╰── ';' expected
+    │                         ╰── expected `;`
 ────╯
 error: aborting due to 2 previous errors
 
@@ -116,7 +117,7 @@ When a version flag is given, jrun scans every `java`/`javac` on `$PATH`, in `$J
 3. Version prefix (e.g. `21` matches `21.0.2`)
 4. Major version, including legacy numbering (e.g. `8` matches `1.8.0_301`)
 
-After a successful compile, the class with a `main` method is run using the resolved JVM, and jrun exits with the program's exit code. The class name is inferred from the source filename, so the filename must match the public class name (standard Java requirement). If nothing changed since the last build (same sources, javac and flags), compilation is skipped.
+After a successful compile, the class with a `main` method is run using the resolved JVM, and jrun exits with the program's exit code. The class name is inferred from the source filename, so the filename must match the public class name (standard Java requirement). A single file is built in a temp dir and leaves nothing behind. With `--output`, `-c` or several inputs the classes are kept, and compilation is skipped if nothing changed since the last build (same sources, javac and flags).
 
 If the selected `javac` version is higher than the selected JVM version, jrun warns upfront to avoid a surprise `UnsupportedClassVersionError` at runtime.
 

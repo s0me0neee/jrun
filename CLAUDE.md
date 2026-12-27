@@ -36,7 +36,8 @@ cargo run -- Main.java -- arg1 arg2
 cargo run -- --watch Main.java
 cargo run -- --force Main.java
 
-# Override output directory for .class files (default: current dir)
+# Override output directory for .class files (default: a temp dir, removed
+# afterwards, when running a single file; otherwise the current dir)
 cargo run -- --output <dir> <file.java>
 
 # Enable all warnings and treat them as errors (-Xlint:all -Werror)
@@ -86,7 +87,7 @@ Startup:
 
 ### Compilation and execution (`src/java.rs`)
 
-`compile(&CompileJob, entry, force)` runs `javac -d <out_dir>` via `tokio::process` (out dir defaults to the cwd). It skips work when a stamp file in `<cache_dir>/jrun/` matches the fingerprint (javac path, `-W`, `--cf` flags, source list), is newer than every source, and the entry `.class` exists. `run(jvm, class_dir, class, args)` inherits stdin/stdout, pipes stderr through `pretty::colorize_stacktrace_line` line by line, and returns `(exit_code, Duration)`. Ctrl-C during a run is left to the JVM (shutdown hooks run).
+`compile(&CompileJob, entry, force)` runs `javac -d <out_dir>` via `tokio::process`. The out dir is `--output`, else a `tempfile` dir for a single-file run without `-c` (like `go run`: always recompiled, no stamp, deleted when `real_main` returns), else the cwd. For stamped jobs it skips work when a stamp file in `<cache_dir>/jrun/` matches the fingerprint (javac path, `-W`, `--cf` flags, source list), is newer than every source, and the entry `.class` exists. `run(jvm, class_dir, class, args)` inherits stdin/stdout, pipes stderr through `pretty::colorize_stacktrace_line` line by line, and returns `(exit_code, Duration)`. Ctrl-C during a run is left to the JVM (shutdown hooks run).
 
 ### Watch mode (`src/watch.rs`)
 
@@ -94,7 +95,7 @@ Uses `notify-debouncer-mini` (200 ms) on each input dir, or a file's parent dir,
 
 ### Diagnostics (`src/diagnostics.rs`)
 
-`render_javac_errors(output)` parses raw javac stderr and renders each diagnostic using `ariadne` — with source snippets, span highlighting, and relative file paths. Supported severities: error, warning, note. Ends with a rustc-style summary line (`error: aborting due to N previous errors[; M warnings]`).
+`compile` passes `JAVAC_FLAGS` (`-XDdiags.layout=…`, plus the JDK 8 `-XDdiagsFormat` spelling) so javac emits a tab-separated `@@jrun` header per diagnostic with severity, lint category and a UTF-16 source offset. `render(output)` parses that (output without the marker is printed raw), widens each offset to the token there, and renders it with `ariadne` (byte-indexed). `explain` maps common javac messages (English only) to a short label, help hints (missing imports, typo suggestions via `strsim`, `=` vs `==`, parse methods, …) and secondary "declared here" labels found by regex. It is used for both failed builds and warnings on successful ones, and ends with a rustc-style summary line.
 
 ### Runtime output colorization (`src/pretty.rs`)
 
